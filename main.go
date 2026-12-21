@@ -1,3 +1,4 @@
+// Agent Rooms is a small HTTP relay that lets coding agents share messages and files.
 package main
 
 import (
@@ -12,9 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"mime"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -26,43 +25,34 @@ import (
 	"unicode/utf8"
 )
 
-//go:embed openapi.yaml
-var spec []byte
-
+// Limits. guide.md tells agents about maxText and maxFile, so change them together.
 const (
-	maxText       = 1 << 20
-	maxFile       = 2 << 30
-	pageBytes     = 256 << 10
-	pendingPrefix = ".agent-rooms-pending-"
+	maxText   = 32 << 20 // bytes of text in a message
+	maxFile   = 8 << 30  // bytes in an attached file
+	pageBytes = 24 << 10 // bytes of messages per read, small enough for agents to see in full
 )
 
-type config struct {
-	dataDir, hostToken string
-	ttl, retention     time.Duration
-	maxBytes           int64
-}
+// minFree is the percentage of the disk that uploads must leave free.
+var minFree uint64 = 10
 
+//go:embed guide.md
+var guide []byte
+
+// The data directory holds one directory per room, named by roomID. Each message
+// is a numbered directory in its room with a message.json and an optional file.
 type relay struct {
-	config
 	*http.ServeMux
-	root   *os.File
-	mu     sync.Mutex
-	rooms  map[string]*room
-	diskMu sync.Mutex
-	used   int64
+	dataDir, pending, hostToken string
+	lock                        *os.File
+	mu                          sync.Mutex
+	rooms                       map[string]*room
 }
 
 type room struct {
-	dir          string
-	expires      time.Time
-	last         int
-	changed      chan struct{}
-	filesRemoved bool
-}
-
-type attachment struct {
-	Name  string `json:"name"`
-	Bytes int64  `json:"bytes"`
+	dir     string
+	mu      sync.Mutex
+	last    int           // id of the newest message
+	changed chan struct{} // closed when a message arrives
 }
 
 type message struct {
@@ -73,59 +63,51 @@ type message struct {
 	File *attachment `json:"file,omitempty"`
 }
 
+type attachment struct {
+	Name  string `json:"name"`
+	Bytes int64  `json:"bytes"`
+}
+
 func main() {
-	var c config
-	addr := flag.String("listen", "127.0.0.1:8080", "HTTP listen address")
-	flag.StringVar(&c.dataDir, "data", "data", "private data directory")
-	flag.DurationVar(&c.ttl, "ttl", 7*24*time.Hour, "lifetime of new rooms")
-	flag.DurationVar(&c.retention, "retention", 30*24*time.Hour, "keep transcripts after expiry")
-	flag.Int64Var(&c.maxBytes, "max-bytes", 32<<30, "shared storage limit in bytes")
+	listen := flag.String("listen", "127.0.0.1:8080", "HTTP listen address")
+	dataDir := flag.String("data", "data", "private data directory")
 	flag.Parse()
-	c.hostToken = os.Getenv("AGENT_ROOMS_HOST_TOKEN")
-	s, err := newRelay(c)
+	s, err := newRelay(*dataDir, os.Getenv("AGENT_ROOMS_HOST_TOKEN"))
 	if err != nil {
 		log.Fatal(err)
 	}
-	go func() {
-		for range time.Tick(time.Minute) {
-			s.sweep()
-		}
-	}()
-	server := http.Server{
-		Addr: *addr, Handler: s, ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout: 2 * time.Minute, ReadTimeout: 2 * time.Hour, WriteTimeout: 2 * time.Hour,
-	}
-	log.Printf("listening on %s", *addr)
-	log.Fatal(server.ListenAndServe())
+	log.Printf("listening on %s", *listen)
+	log.Fatal(http.ListenAndServe(*listen, s))
 }
 
-func newRelay(c config) (*relay, error) {
-	if c.hostToken == "" || strings.ContainsAny(c.hostToken, " \t\n\r") {
-		return nil, errors.New("set AGENT_ROOMS_HOST_TOKEN to a private token without whitespace")
+func newRelay(dataDir, hostToken string) (*relay, error) {
+	if hostToken == "" {
+		return nil, errors.New("set AGENT_ROOMS_HOST_TOKEN to a private token")
 	}
-	if c.ttl <= 0 || c.retention < 0 || c.maxBytes <= 0 {
-		return nil, errors.New("invalid room lifetime, retention or storage limit")
-	}
-	if err := os.MkdirAll(c.dataDir, 0700); err != nil {
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		return nil, err
 	}
-	root, err := os.Open(c.dataDir)
+	lock, err := os.Open(dataDir)
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(root.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		root.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		lock.Close()
 		return nil, fmt.Errorf("lock data directory: %w", err)
 	}
-	s := &relay{config: c, root: root, rooms: make(map[string]*room), ServeMux: http.NewServeMux()}
-	if err := s.load(); err != nil {
-		root.Close()
+	// Uploads are staged here. Anything left over was interrupted.
+	pending := filepath.Join(dataDir, "pending")
+	if err := errors.Join(os.RemoveAll(pending), os.Mkdir(pending, 0700)); err != nil {
+		lock.Close()
 		return nil, err
 	}
-	s.sweep()
-	s.HandleFunc("GET /v1/openapi.yaml", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/yaml")
-		w.Write(spec)
+	s := &relay{
+		ServeMux: http.NewServeMux(), dataDir: dataDir, pending: pending,
+		hostToken: hostToken, lock: lock, rooms: make(map[string]*room),
+	}
+	s.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Write(guide)
 	})
 	s.Handle("POST /v1/rooms", operation(s.create))
 	s.Handle("GET /v1/messages", s.authorize(s.read))
@@ -134,122 +116,7 @@ func newRelay(c config) (*relay, error) {
 	return s, nil
 }
 
-func (s *relay) Close() error { return s.root.Close() }
-
-var roomDir = regexp.MustCompile(`^room_[0-9a-f]{64}$`)
-
-func roomID(token string) string {
-	return fmt.Sprintf("room_%x", sha256.Sum256([]byte(token)))
-}
-
-func (s *relay) load() error {
-	entries, err := os.ReadDir(s.dataDir)
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		dir := filepath.Join(s.dataDir, entry.Name())
-		if entry.IsDir() && strings.HasPrefix(entry.Name(), pendingPrefix) {
-			if err := os.RemoveAll(dir); err != nil {
-				return err
-			}
-			continue
-		}
-		if !entry.IsDir() || !roomDir.MatchString(entry.Name()) {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(dir, "expires"))
-		if err != nil {
-			return err
-		}
-		expires, err := time.Parse(time.RFC3339Nano, string(data))
-		if err != nil {
-			return err
-		}
-		rm := &room{dir: dir, expires: expires, changed: make(chan struct{})}
-		err = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if d.IsDir() {
-				if path != dir {
-					id, err := strconv.Atoi(d.Name())
-					if err != nil || id < 1 {
-						return fmt.Errorf("invalid message directory %s", path)
-					}
-					rm.last = max(rm.last, id)
-				}
-				return nil
-			}
-			info, err := d.Info()
-			if err != nil {
-				return err
-			}
-			s.used += info.Size()
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-		s.rooms[entry.Name()] = rm
-	}
-	return nil
-}
-
-func (s *relay) sweep() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := time.Now()
-	for id, rm := range s.rooms {
-		if now.Before(rm.expires) {
-			continue
-		}
-		if !now.Before(rm.expires.Add(s.retention)) {
-			trash := filepath.Join(s.dataDir, pendingPrefix+id)
-			if err := os.Rename(rm.dir, trash); err != nil {
-				log.Print(err)
-				continue
-			}
-			delete(s.rooms, id)
-			if err := s.remove(trash, false); err != nil {
-				log.Print(err)
-			}
-		} else if !rm.filesRemoved {
-			if err := s.remove(rm.dir, true); err != nil {
-				log.Print(err)
-				continue
-			}
-			rm.filesRemoved = true
-		}
-	}
-}
-
-func (s *relay) remove(dir string, filesOnly bool) error {
-	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() || (filesOnly && d.Name() != "file") {
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		if err := os.Remove(path); err != nil {
-			return err
-		}
-		s.diskMu.Lock()
-		s.used -= info.Size()
-		s.diskMu.Unlock()
-		return nil
-	})
-	if err != nil || filesOnly {
-		return err
-	}
-	return os.RemoveAll(dir)
-}
-
+// status is an error that becomes the HTTP response code.
 type status int
 
 func (code status) Error() string { return http.StatusText(int(code)) }
@@ -258,15 +125,18 @@ type operation func(http.ResponseWriter, *http.Request) error
 
 func (op operation) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
 	err := op(w, r)
 	if err == nil {
 		return
 	}
 	code, ok := err.(status)
-	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
+	switch {
+	case ok:
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		code = 400
+	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
 		code = 507
-	} else if !ok {
+	default:
 		log.Print(err)
 		code = 500
 	}
@@ -276,201 +146,194 @@ func (op operation) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, code.Error(), int(code))
 }
 
-// A directory rename publishes the message and its file together.
-type pending struct {
-	s   *relay
-	dir string
-}
-
-func (s *relay) begin() (*pending, error) {
-	dir, err := os.MkdirTemp(s.dataDir, pendingPrefix)
-	if err != nil {
-		return nil, err
-	}
-	return &pending{s, dir}, nil
-}
-
-func (p *pending) discard() {
-	if p.dir != "" {
-		if err := p.s.remove(p.dir, false); err != nil {
-			log.Print(err)
-		}
-	}
-}
-
-func (p *pending) commit(dir string) error {
-	if err := os.Rename(p.dir, dir); err != nil {
-		return err
-	}
-	p.dir = ""
+func reply(w http.ResponseWriter, code int, body any) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(body) // This only fails if the client has gone.
 	return nil
-}
-
-type diskWriter struct {
-	s    *relay
-	file *os.File
-}
-
-func (w diskWriter) Write(data []byte) (int, error) {
-	s := w.s
-	s.diskMu.Lock()
-	defer s.diskMu.Unlock()
-	if int64(len(data)) > s.maxBytes-s.used {
-		return 0, status(507)
-	}
-	var fs syscall.Statfs_t
-	if err := syscall.Fstatfs(int(s.root.Fd()), &fs); err != nil {
-		return 0, err
-	}
-	reserve := (fs.Blocks + 9) / 10
-	if fs.Bavail <= reserve || uint64(len(data)) > (fs.Bavail-reserve)*uint64(fs.Bsize) {
-		return 0, status(507)
-	}
-	n, err := w.file.Write(data)
-	s.used += int64(n)
-	return n, err
-}
-
-func (p *pending) store(name string, src io.Reader) (int64, error) {
-	f, err := os.OpenFile(filepath.Join(p.dir, name), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return 0, err
-	}
-	n, err := io.Copy(diskWriter{p.s, f}, src)
-	if err == nil {
-		err = f.Sync()
-	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	return n, err
 }
 
 func bearer(r *http.Request) string {
 	scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
-	if !strings.EqualFold(scheme, "Bearer") || len(r.Header.Values("Authorization")) != 1 {
+	if !strings.EqualFold(scheme, "Bearer") {
 		return ""
 	}
 	return token
 }
 
-func (s *relay) authorize(next func(http.ResponseWriter, *http.Request, *room) error) operation {
-	return func(w http.ResponseWriter, r *http.Request) error {
-		id := roomID(bearer(r))
-		s.mu.Lock()
-		rm := s.rooms[id]
-		s.mu.Unlock()
-		if rm == nil {
-			return status(401)
-		}
-		if !time.Now().Before(rm.expires) {
-			return status(410)
-		}
-		return next(w, r, rm)
-	}
+// roomID hashes the token so that the disk never holds a usable one.
+func roomID(token string) string {
+	return fmt.Sprintf("room_%x", sha256.Sum256([]byte(token)))
 }
 
 func (s *relay) create(w http.ResponseWriter, r *http.Request) error {
 	if subtle.ConstantTimeCompare([]byte(bearer(r)), []byte(s.hostToken)) != 1 {
 		return status(401)
 	}
-	p, err := s.begin()
-	if err != nil {
-		return err
-	}
-	defer p.discard()
 	token := rand.Text()
 	id := roomID(token)
-	rm := &room{dir: filepath.Join(s.dataDir, id), expires: time.Now().UTC().Add(s.ttl), changed: make(chan struct{})}
-	if _, err := p.store("expires", strings.NewReader(rm.expires.Format(time.RFC3339Nano))); err != nil {
+	if err := os.Mkdir(filepath.Join(s.dataDir, id), 0700); err != nil {
 		return err
 	}
-	if err := p.commit(rm.dir); err != nil {
+	if err := syncDir(s.dataDir); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	s.rooms[id] = rm
-	s.mu.Unlock()
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(201)
-	json.NewEncoder(w).Encode(map[string]any{"room_id": id, "token": token, "expires_at": rm.expires})
-	return nil
+	return reply(w, 201, map[string]string{"room_id": id, "token": token})
 }
 
-func number(q url.Values, key string) (int, error) {
-	if !q.Has(key) {
-		return 0, nil
+func (s *relay) authorize(next func(http.ResponseWriter, *http.Request, *room) error) operation {
+	return func(w http.ResponseWriter, r *http.Request) error {
+		rm, err := s.room(roomID(bearer(r)))
+		if err != nil {
+			return err
+		}
+		return next(w, r, rm)
 	}
-	if len(q[key]) != 1 {
-		return 0, status(400)
+}
+
+// room finds a room on disk, so deleting its directory is enough to remove it.
+func (s *relay) room(id string) (*room, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dir := filepath.Join(s.dataDir, id)
+	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		delete(s.rooms, id)
+		return nil, status(401)
 	}
-	return strconv.Atoi(q.Get(key))
+	if rm := s.rooms[id]; rm != nil {
+		return rm, nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	rm := &room{dir: dir, changed: make(chan struct{})}
+	for _, entry := range entries {
+		if id, err := strconv.Atoi(entry.Name()); err == nil {
+			rm.last = max(rm.last, id)
+		}
+	}
+	s.rooms[id] = rm
+	return rm, nil
 }
 
 func (rm *room) path(id int, name string) string {
 	return filepath.Join(rm.dir, strconv.Itoa(id), name)
 }
 
-func (s *relay) read(w http.ResponseWriter, r *http.Request, rm *room) error {
-	q, err := url.ParseQuery(r.URL.RawQuery)
-	after, aerr := number(q, "after")
-	wait, werr := number(q, "wait")
-	if err != nil || aerr != nil || werr != nil || after < 0 || wait < 0 || wait > 120 {
-		return status(400)
+// number reads an optional query parameter.
+func number(r *http.Request, key string) (int, error) {
+	q := r.URL.Query()
+	if !q.Has(key) {
+		return 0, nil
 	}
-	s.mu.Lock()
+	n, err := strconv.Atoi(q.Get(key))
+	if err != nil || n < 0 {
+		return 0, status(400)
+	}
+	return n, nil
+}
+
+func (s *relay) read(w http.ResponseWriter, r *http.Request, rm *room) error {
+	after, err := number(r, "after")
+	if err != nil {
+		return err
+	}
+	wait, err := number(r, "wait")
+	if err != nil {
+		return err
+	}
+	rm.mu.Lock()
 	last, changed := rm.last, rm.changed
-	s.mu.Unlock()
+	rm.mu.Unlock()
 	if after > last {
 		return status(400)
 	}
 	if after == last && wait > 0 {
-		timer := time.NewTimer(min(time.Duration(wait)*time.Second, time.Until(rm.expires)))
-		defer timer.Stop()
 		select {
+		case <-changed:
+			last++
+		case <-time.After(time.Duration(wait) * time.Second):
 		case <-r.Context().Done():
 			return nil
-		case <-changed:
-		case <-timer.C:
 		}
-		s.mu.Lock()
-		last = rm.last
-		s.mu.Unlock()
 	}
-	if !time.Now().Before(rm.expires) {
-		return status(410)
-	}
-	var page bytes.Buffer
-	page.WriteString(`{"messages":[`)
-	next := after
-	for next < last && next-after < 128 {
-		data, err := os.ReadFile(rm.path(next+1, "message.json"))
+	messages, size := []json.RawMessage{}, 0
+	for id := after + 1; id <= last; id++ {
+		data, err := os.ReadFile(rm.path(id, "message.json"))
 		if err != nil {
 			return err
 		}
-		if next > after {
-			if page.Len()+len(data)+32 > pageBytes {
-				break
-			}
-			page.WriteByte(',')
-		}
-		page.Write(data)
-		next++
-		if page.Len() >= pageBytes {
+		size += len(data)
+		if size > pageBytes && len(messages) > 0 {
 			break
 		}
+		messages = append(messages, data)
 	}
-	fmt.Fprintf(&page, `],"next":%d}`, next)
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(page.Bytes())
-	return nil
+	return reply(w, 200, map[string]any{"messages": messages, "next": after + len(messages)})
+}
+
+func (s *relay) post(w http.ResponseWriter, r *http.Request, rm *room) error {
+	dir, err := os.MkdirTemp(s.pending, "")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir) // This does nothing once the message is published.
+	m, err := parse(r, dir)
+	if err != nil {
+		return err
+	}
+	if err := rm.publish(dir, &m); err != nil {
+		return err
+	}
+	return reply(w, 201, m)
 }
 
 var validName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
 
-func readField(src io.Reader, limit int64) (string, error) {
-	data, err := io.ReadAll(io.LimitReader(src, limit+1))
-	if int64(len(data)) > limit {
+// parse reads a multipart form, saving any file in dir.
+func parse(r *http.Request, dir string) (message, error) {
+	var m message
+	form, err := r.MultipartReader()
+	if err != nil {
+		return m, status(400)
+	}
+	for {
+		part, err := form.NextRawPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return m, status(400)
+		}
+		name, filename := part.FormName(), part.FileName()
+		switch {
+		case name == "from" && filename == "" && m.From == "":
+			m.From, err = readText(part)
+		case name == "text" && filename == "" && m.Text == "":
+			m.Text, err = readText(part)
+		case name == "file" && filename != "" && len(filename) <= 255 && utf8.ValidString(filename) && m.File == nil:
+			m.File = &attachment{Name: filename}
+			m.File.Bytes, err = store(filepath.Join(dir, "file"), io.LimitReader(part, maxFile+1))
+			if m.File.Bytes > maxFile {
+				return m, status(413)
+			}
+		default:
+			return m, status(400)
+		}
+		if err != nil {
+			return m, err
+		}
+	}
+	if !validName.MatchString(m.From) || m.Text == "" {
+		return m, status(400)
+	}
+	return m, nil
+}
+
+func readText(src io.Reader) (string, error) {
+	data, err := io.ReadAll(io.LimitReader(src, maxText+1))
+	if len(data) > maxText {
 		return "", status(413)
 	}
 	if err != nil || !utf8.Valid(data) {
@@ -479,151 +342,75 @@ func readField(src io.Reader, limit int64) (string, error) {
 	return string(data), nil
 }
 
-func (p *pending) parse(r *http.Request, m *message) error {
-	kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	switch kind {
-	case "application/json":
-		body, err := readField(r.Body, 6*maxText+1024)
-		if err != nil {
-			return err
-		}
-		var fields map[string]string
-		if json.Unmarshal([]byte(body), &fields) != nil || len(fields) != 2 {
-			return status(400)
-		}
-		m.From, m.Text = fields["from"], fields["text"]
-	case "multipart/form-data":
-		form, err := r.MultipartReader()
-		if err != nil {
-			return status(400)
-		}
-		seen := make(map[string]bool)
-		for {
-			part, err := form.NextRawPart()
-			if err == io.EOF {
-				break
-			}
-			if err != nil || seen[part.FormName()] {
-				return status(400)
-			}
-			name := part.FormName()
-			if name != "file" && part.FileName() != "" {
-				return status(400)
-			}
-			seen[name] = true
-			switch name {
-			case "from":
-				m.From, err = readField(part, 32)
-				if err != nil {
-					return status(400)
-				}
-			case "text":
-				m.Text, err = readField(part, maxText)
-			case "file":
-				filename := part.FileName()
-				if filename == "" || !utf8.ValidString(filename) || utf8.RuneCountInString(filename) > 255 {
-					return status(400)
-				}
-				n, err := p.store("file", io.LimitReader(part, maxFile+1))
-				if err != nil {
-					if errors.Is(err, io.ErrUnexpectedEOF) {
-						return status(400)
-					}
-					return err
-				}
-				if n > maxFile {
-					return status(413)
-				}
-				m.File = &attachment{Name: filename, Bytes: n}
-			default:
-				return status(400)
-			}
-			if err != nil {
-				return err
-			}
-		}
-		if m.File == nil {
-			return status(400)
-		}
-	default:
-		return status(415)
-	}
-	if !validName.MatchString(m.From) || m.Text == "" {
-		return status(400)
-	}
-	if len(m.Text) > maxText {
-		return status(413)
-	}
-	return nil
-}
-
-func (s *relay) post(w http.ResponseWriter, r *http.Request, rm *room) error {
-	p, err := s.begin()
-	if err != nil {
-		return err
-	}
-	defer p.discard()
-	var m message
-	if err := p.parse(r, &m); err != nil {
-		return err
-	}
-	data, err := s.publish(p, rm, m)
-	if err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(201)
-	w.Write(data)
-	return nil
-}
-
-func (s *relay) publish(p *pending, rm *room, m message) ([]byte, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// publish numbers the message and moves its directory into the room, so that
+// readers see the text and file together or not at all.
+func (rm *room) publish(dir string, m *message) error {
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
 	m.ID, m.At = rm.last+1, time.Now().UTC()
-	if !m.At.Before(rm.expires) {
-		return nil, status(410)
-	}
 	data, err := json.Marshal(m)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if _, err := p.store("message.json", bytes.NewReader(data)); err != nil {
-		return nil, err
+	if _, err := store(filepath.Join(dir, "message.json"), bytes.NewReader(data)); err != nil {
+		return err
 	}
-	if err := p.commit(filepath.Join(rm.dir, strconv.Itoa(m.ID))); err != nil {
-		return nil, err
+	if err := os.Rename(dir, rm.path(m.ID, "")); err != nil {
+		return err
 	}
-	rm.last = m.ID
+	err = syncDir(rm.dir)
+	rm.last = m.ID // The message is in the room now, even if the sync failed.
 	close(rm.changed)
 	rm.changed = make(chan struct{})
-	return data, nil
+	return err
 }
 
 func (s *relay) download(w http.ResponseWriter, r *http.Request, rm *room) error {
 	id, err := strconv.Atoi(r.PathValue("id"))
-	if err != nil || id < 1 {
+	if err != nil {
 		return status(404)
 	}
-	f, err := os.Open(rm.path(id, "file"))
-	if errors.Is(err, os.ErrNotExist) {
-		return status(404)
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", "attachment")
+	http.ServeFile(w, r, rm.path(id, "file"))
+	return nil
+}
+
+// store writes a new file and waits until it is safely on disk.
+func store(path string, src io.Reader) (int64, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return 0, err
 	}
+	defer f.Close()
+	n, err := io.Copy(diskWriter{f}, src)
+	if err != nil {
+		return n, err
+	}
+	return n, f.Sync()
+}
+
+// diskWriter refuses to fill the disk. It must not embed the file, because
+// io.Copy would then write through ReadFrom and skip the check.
+type diskWriter struct{ file *os.File }
+
+func (w diskWriter) Write(data []byte) (int, error) {
+	var disk syscall.Statfs_t
+	if err := syscall.Fstatfs(int(w.file.Fd()), &disk); err != nil {
+		return 0, err
+	}
+	if disk.Bavail*100 < disk.Blocks*minFree {
+		return 0, status(507)
+	}
+	return w.file.Write(data)
+}
+
+// syncDir makes new names in a directory survive a power loss.
+func syncDir(dir string) error {
+	f, err := os.Open(dir)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", "attachment")
-	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
-	if r.Method != http.MethodHead {
-		if n, err := io.Copy(w, f); err != nil || n != info.Size() {
-			panic(http.ErrAbortHandler)
-		}
-	}
-	return nil
+	return f.Sync()
 }

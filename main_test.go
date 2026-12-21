@@ -9,26 +9,21 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
-func newTestRelay(t *testing.T) *relay {
+func start(t *testing.T, dir string) *relay {
 	t.Helper()
-	r, err := newRelay(config{
-		dataDir: t.TempDir(), hostToken: "test-host", ttl: time.Hour,
-		retention: time.Hour, maxBytes: 1 << 30,
-	})
+	s, err := newRelay(dir, "test-host")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if err := r.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-	return r
+	t.Cleanup(func() { s.lock.Close() })
+	return s
 }
 
 func request(t *testing.T, h http.Handler, method, path, token, contentType string, body io.Reader, want int) *httptest.ResponseRecorder {
@@ -45,9 +40,6 @@ func request(t *testing.T, h http.Handler, method, path, token, contentType stri
 	if w.Code != want {
 		t.Fatalf("%s %s: got %d, want %d: %.200s", method, path, w.Code, want, w.Body.String())
 	}
-	if token != "" && want != 401 && w.Header().Get("Cache-Control") != "no-store" {
-		t.Errorf("%s %s: missing Cache-Control: no-store", method, path)
-	}
 	return w
 }
 
@@ -60,295 +52,225 @@ func decode[T any](t *testing.T, w *httptest.ResponseRecorder) T {
 	return result
 }
 
-func createRoom(t *testing.T, h http.Handler) string {
+type testRoom struct {
+	ID    string `json:"room_id"`
+	Token string `json:"token"`
+}
+
+func createRoom(t *testing.T, s *relay) testRoom {
 	t.Helper()
-	w := request(t, h, "POST", "/v1/rooms", "test-host", "", nil, 201)
-	room := decode[struct {
-		RoomID    string    `json:"room_id"`
-		Token     string    `json:"token"`
-		ExpiresAt time.Time `json:"expires_at"`
-	}](t, w)
-	if room.RoomID == "" || room.Token == "" || room.Token == room.RoomID || room.ExpiresAt.IsZero() {
-		t.Fatal("invalid room credentials or expiry")
+	room := decode[testRoom](t, request(t, s, "POST", "/v1/rooms", "test-host", "", nil, 201))
+	if room.ID == "" || room.Token == "" || strings.Contains(room.ID, room.Token) {
+		t.Fatalf("invalid room: %+v", room)
 	}
-	return room.Token
+	return room
 }
 
-func TestAuthentication(t *testing.T) {
-	r := newTestRelay(t)
-	spec, err := os.ReadFile("openapi.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	w := request(t, r, "GET", "/v1/openapi.yaml", "", "", nil, 200)
-	if !bytes.Equal(w.Body.Bytes(), spec) {
-		t.Fatal("public spec differs from openapi.yaml")
-	}
-	token := createRoom(t, r)
-	for _, credential := range []string{"", token} {
-		request(t, r, "POST", "/v1/rooms", credential, "", nil, 401)
-	}
-	for _, credential := range []string{"", "test-host", "wrong"} {
-		request(t, r, "GET", "/v1/messages", credential, "", nil, 401)
-		request(t, r, "POST", "/v1/messages", credential, "", nil, 401)
-		request(t, r, "GET", "/v1/messages/1/file", credential, "", nil, 401)
-	}
-}
-
-type testMessage struct {
-	ID         int
-	At         time.Time
-	From, Text string
-	File       *struct {
-		Name  string
-		Bytes int
-	}
-}
-
-type testPage struct {
-	Messages []testMessage
+type page struct {
+	Messages []message
 	Next     int
 }
 
-func TestReadAndWait(t *testing.T) {
-	r := newTestRelay(t)
-	token := createRoom(t, r)
-	post := func(text string) testMessage {
-		body := strings.NewReader(`{"from":"agent-a","text":"` + text + `"}`)
-		return decode[testMessage](t, request(t, r, "POST", "/v1/messages", token, "application/json", body, 201))
-	}
-	first := post("one")
-	path := fmt.Sprintf("/v1/messages?after=%d", first.ID)
-	req := httptest.NewRequest("GET", path+"&wait=10", nil)
-	req.Header.Set("Authorization", "Bearer "+token)
-	w := httptest.NewRecorder()
-	done := make(chan struct{})
-	go func() {
-		r.ServeHTTP(w, req)
-		close(done)
-	}()
-	select {
-	case <-done:
-		t.Fatal("long poll returned before the next message")
-	case <-time.After(25 * time.Millisecond):
-	}
-	second := post("two")
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("long poll did not wake up")
-	}
-	p := decode[testPage](t, w)
-	if w.Code != 200 || len(p.Messages) != 1 || p.Messages[0] != second || p.Next != second.ID {
-		t.Fatalf("unexpected poll result: %+v", p)
-	}
-	p = decode[testPage](t, request(t, r, "GET", "/v1/messages", token, "", nil, 200))
-	if first.ID < 1 || first.At.IsZero() || first.From != "agent-a" || first.Text != "one" ||
-		second.ID <= first.ID || second.Text != "two" || len(p.Messages) != 2 ||
-		p.Messages[0] != first || p.Messages[1] != second || p.Next != second.ID {
-		t.Fatalf("unexpected history: %+v", p)
-	}
-	path = fmt.Sprintf("/v1/messages?after=%d", second.ID)
-	p = decode[testPage](t, request(t, r, "GET", path, token, "", nil, 200))
-	if p.Messages == nil || len(p.Messages) != 0 || p.Next != second.ID {
-		t.Fatalf("unexpected empty page: %+v", p)
-	}
+func read(t *testing.T, s *relay, token, query string) page {
+	t.Helper()
+	return decode[page](t, request(t, s, "GET", "/v1/messages?"+query, token, "", nil, 200))
 }
 
-func upload(t *testing.T, h http.Handler, token string, file []byte, want int) *httptest.ResponseRecorder {
+// post sends a form with the given fields, plus a file unless it is nil.
+func post(t *testing.T, s *relay, token string, file []byte, want int, fields ...string) message {
 	t.Helper()
 	var body bytes.Buffer
 	form := multipart.NewWriter(&body)
-	form.WriteField("from", "agent-a")
-	form.WriteField("text", "log")
-	part, err := form.CreateFormFile("file", "client.log")
+	for i := 0; i < len(fields); i += 2 {
+		form.WriteField(fields[i], fields[i+1])
+	}
+	if file != nil {
+		part, err := form.CreateFormFile("file", "client.log")
+		if err != nil {
+			t.Fatal(err)
+		}
+		part.Write(file)
+	}
+	form.Close()
+	w := request(t, s, "POST", "/v1/messages", token, form.FormDataContentType(), &body, want)
+	if want != 201 {
+		return message{}
+	}
+	return decode[message](t, w)
+}
+
+func pendingUploads(t *testing.T, s *relay) int {
+	t.Helper()
+	entries, err := os.ReadDir(s.pending)
 	if err != nil {
 		t.Fatal(err)
 	}
-	part.Write(file)
-	form.Close()
-	return request(t, h, "POST", "/v1/messages", token, form.FormDataContentType(), &body, want)
+	return len(entries)
 }
 
-func TestPrivateFiles(t *testing.T) {
-	r := newTestRelay(t)
-	a, b := createRoom(t, r), createRoom(t, r)
+func TestAuthentication(t *testing.T) {
+	s := start(t, t.TempDir())
+	request(t, s, "GET", "/", "", "", nil, 200)
+	room := createRoom(t, s)
+	for _, token := range []string{"", "wrong", room.Token} {
+		request(t, s, "POST", "/v1/rooms", token, "", nil, 401)
+	}
+	for _, token := range []string{"", "wrong", "test-host", room.ID} {
+		request(t, s, "GET", "/v1/messages", token, "", nil, 401)
+		request(t, s, "POST", "/v1/messages", token, "", nil, 401)
+		request(t, s, "GET", "/v1/messages/1/file", token, "", nil, 401)
+	}
+	if _, err := newRelay(t.TempDir(), ""); err == nil {
+		t.Fatal("started without a host token")
+	}
+}
+
+func TestReadAndWait(t *testing.T) {
+	s := start(t, t.TempDir())
+	token := createRoom(t, s).Token
+	if p := read(t, s, token, "after=0&wait=0"); p.Messages == nil || len(p.Messages) != 0 || p.Next != 0 {
+		t.Fatalf("unexpected empty page: %+v", p)
+	}
+	text := "it's \"quoted\"\n<&> é\n"
+	first := post(t, s, token, nil, 201, "from", "agent-a", "text", text)
+	if first.ID != 1 || first.At.IsZero() || first.From != "agent-a" || first.Text != text || first.File != nil {
+		t.Fatalf("unexpected message: %+v", first)
+	}
+	done := make(chan page)
+	go func() { done <- read(t, s, token, "after=1&wait=10") }()
+	select {
+	case <-done:
+		t.Fatal("read returned before the next message")
+	case <-time.After(25 * time.Millisecond):
+	}
+	second := post(t, s, token, nil, 201, "from", "agent-b", "text", "two")
+	select {
+	case p := <-done:
+		if len(p.Messages) != 1 || p.Messages[0] != second || p.Next != 2 {
+			t.Fatalf("unexpected page: %+v", p)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("read did not wake up")
+	}
+	if p := read(t, s, token, ""); len(p.Messages) != 2 || p.Messages[0] != first || p.Messages[1] != second {
+		t.Fatalf("unexpected history: %+v", p)
+	}
+}
+
+func TestFiles(t *testing.T) {
+	s := start(t, t.TempDir())
+	a, b := createRoom(t, s).Token, createRoom(t, s).Token
 	data := []byte{0x1f, 0x8b, 0, 0xff, '\r', '\n'}
-	m := decode[testMessage](t, upload(t, r, a, data, 201))
-	if m.File == nil || m.File.Name != "client.log" || m.File.Bytes != len(data) || m.Text != "log" {
-		t.Fatalf("bad file metadata: %+v", m.File)
+	m := post(t, s, a, data, 201, "from", "agent-a", "text", "log")
+	if m.File == nil || *m.File != (attachment{"client.log", int64(len(data))}) {
+		t.Fatalf("unexpected file: %+v", m.File)
 	}
-	path := fmt.Sprintf("/v1/messages/%d/file", m.ID)
-	request(t, r, "GET", path, b, "", nil, 404)
-	p := decode[testPage](t, request(t, r, "GET", "/v1/messages", b, "", nil, 200))
-	if len(p.Messages) != 0 || p.Next != 0 {
-		t.Fatal("another room can read the transcript")
-	}
-	upload(t, r, b, []byte("other room"), 201)
-	w := request(t, r, "GET", path, a, "", nil, 200)
+	w := request(t, s, "GET", "/v1/messages/1/file", a, "", nil, 200)
 	if !bytes.Equal(w.Body.Bytes(), data) || w.Header().Get("Content-Type") != "application/octet-stream" ||
-		w.Header().Get("Content-Length") != fmt.Sprint(len(data)) ||
 		w.Header().Get("Content-Disposition") != "attachment" {
-		t.Fatal("incorrect attachment bytes or headers")
+		t.Fatal("incorrect file or headers")
+	}
+	post(t, s, a, nil, 201, "from", "agent-a", "text", "no file")
+	for _, id := range []string{"0", "2", "3", "x", "%2e%2e"} {
+		request(t, s, "GET", "/v1/messages/"+id+"/file", a, "", nil, 404)
+	}
+	request(t, s, "GET", "/v1/messages/1/file", b, "", nil, 404)
+	if p := read(t, s, b, ""); len(p.Messages) != 0 {
+		t.Fatal("another room can read the messages")
 	}
 }
 
 func TestInvalidRequests(t *testing.T) {
-	r := newTestRelay(t)
-	token := createRoom(t, r)
-	for _, query := range []string{"wait=-1", "wait=121", "after=1", "after=-1", "after=abc"} {
-		request(t, r, "GET", "/v1/messages?"+query, token, "", nil, 400)
+	s := start(t, t.TempDir())
+	token := createRoom(t, s).Token
+	for _, query := range []string{"wait=-1", "wait=", "after=1", "after=-1", "after=abc"} {
+		request(t, s, "GET", "/v1/messages?"+query, token, "", nil, 400)
 	}
-	for _, body := range []string{`{`, `{"from":"bad name","text":"hi"}`, `{"from":"a","text":""}`,
-		`{"from":"a","text":"hi","id":1}`, `{"from":"a","text":"hi"} {}`} {
-		request(t, r, "POST", "/v1/messages", token, "application/json", strings.NewReader(body), 400)
+	form := "multipart/form-data; boundary=a"
+	for _, body := range []string{"", "--a--\r\n", "--a\r\nContent-Disposition: form-data; name=file; filename=x\r\n\r\ncut off"} {
+		request(t, s, "POST", "/v1/messages", token, form, strings.NewReader(body), 400)
 	}
-	large := `{"from":"a","text":"` + strings.Repeat("é", 1<<19+1) + `"}`
-	request(t, r, "POST", "/v1/messages", token, "application/json", strings.NewReader(large), 413)
-	request(t, r, "POST", "/v1/messages", token, "text/plain", strings.NewReader("hi"), 415)
-	request(t, r, "POST", "/v1/messages", token, "multipart/form-data; boundary=a", strings.NewReader("--a--\r\n"), 400)
-	var body bytes.Buffer
-	form := multipart.NewWriter(&body)
-	form.WriteField("text", strings.Repeat("a", maxText)+"é")
-	form.Close()
-	request(t, r, "POST", "/v1/messages", token, form.FormDataContentType(), &body, 413)
+	request(t, s, "POST", "/v1/messages", token, "application/json", strings.NewReader(`{"from":"a","text":"hi"}`), 400)
+	post(t, s, token, nil, 400, "from", "bad name", "text", "hi")
+	post(t, s, token, nil, 400, "from", "a", "text", "")
+	post(t, s, token, nil, 400, "from", "a", "text", "\xff")
+	post(t, s, token, nil, 413, "from", "a", "text", strings.Repeat("a", maxText+1))
+	post(t, s, token, nil, 400, "from", "a", "from", "b", "text", "hi")
+	post(t, s, token, nil, 400, "from", "a", "text", "hi", "extra", "x")
+	post(t, s, token, []byte("x"), 400, "from", "a")
+	if p := read(t, s, token, ""); len(p.Messages) != 0 || pendingUploads(t, s) != 0 {
+		t.Fatal("a rejected message left something behind")
+	}
 }
 
-func TestRestartAndExpiry(t *testing.T) {
-	cfg := config{dataDir: t.TempDir(), hostToken: "test-host", ttl: time.Hour, retention: time.Hour, maxBytes: 1 << 20}
-	s, err := newRelay(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if second, err := newRelay(cfg); err == nil {
-		second.Close()
+func TestRestartAndDelete(t *testing.T) {
+	dir := t.TempDir()
+	s := start(t, dir)
+	if _, err := newRelay(dir, "test-host"); err == nil {
 		t.Fatal("two servers opened the same data directory")
 	}
-	token := createRoom(t, s)
-	upload(t, s, token, []byte("private"), 201)
-	used := s.used
-	p, err := s.begin()
-	if err != nil {
+	room, other := createRoom(t, s), createRoom(t, s)
+	post(t, s, room.Token, []byte("private"), 201, "from", "a", "text", "log")
+	if err := os.Mkdir(filepath.Join(s.pending, "unfinished"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.store("file", strings.NewReader("unfinished")); err != nil {
-		t.Fatal(err)
+	s.lock.Close()
+
+	s = start(t, dir)
+	if pendingUploads(t, s) != 0 {
+		t.Fatal("unfinished upload survived a restart")
 	}
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
+	if w := request(t, s, "GET", "/v1/messages/1/file", room.Token, "", nil, 200); w.Body.String() != "private" {
+		t.Fatal("wrong file after a restart")
 	}
-	s, err = newRelay(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	if _, err := os.Stat(p.dir); !os.IsNotExist(err) || s.used != used {
-		t.Fatal("unfinished upload survived restart or quota was miscounted")
-	}
-	w := request(t, s, "GET", "/v1/messages/1/file", token, "", nil, 200)
-	if w.Body.String() != "private" {
-		t.Fatal("wrong file after restart")
-	}
-	body := strings.NewReader(`{"from":"agent","text":"hi"}`)
-	w = request(t, s, "POST", "/v1/messages", token, "application/json", body, 201)
-	if decode[testMessage](t, w).ID != 2 {
-		t.Fatal("message sequence reset on restart")
+	if m := post(t, s, room.Token, nil, 201, "from", "a", "text", "hi"); m.ID != 2 {
+		t.Fatalf("message id after a restart: got %d, want 2", m.ID)
 	}
 
-	rm := s.rooms[roomID(token)]
-	rm.expires = time.Now().Add(30 * time.Millisecond)
-	request(t, s, "GET", "/v1/messages?after=2&wait=5", token, "", nil, 410)
-	request(t, s, "GET", "/v1/messages/1/file", token, "", nil, 410)
-	request(t, s, "POST", "/v1/messages", token, "", nil, 410)
-	used = s.used
-	s.sweep()
-	if _, err := os.Stat(rm.path(1, "file")); !os.IsNotExist(err) || s.used != used-7 {
-		t.Fatal("expired file was not removed")
-	}
-	if _, err := os.Stat(rm.path(1, "message.json")); err != nil {
+	if err := os.RemoveAll(filepath.Join(dir, room.ID)); err != nil {
 		t.Fatal(err)
 	}
-	s.retention = 0
-	s.sweep()
-	if _, err := os.Stat(rm.dir); !os.IsNotExist(err) || s.used != 0 {
-		t.Fatal("expired transcript or quota survived purge")
-	}
+	request(t, s, "GET", "/v1/messages", room.Token, "", nil, 401)
+	request(t, s, "GET", "/v1/messages", other.Token, "", nil, 200)
 }
 
-func TestSharedBudget(t *testing.T) {
-	s := newTestRelay(t)
-	a, b := createRoom(t, s), createRoom(t, s)
-	initial := s.used
-	s.maxBytes = initial + 8192
-	upload(t, s, a, make([]byte, 8192), 507)
-	if s.used != initial {
-		t.Fatal("failed publication leaked quota")
+func TestFullDisk(t *testing.T) {
+	s := start(t, t.TempDir())
+	token := createRoom(t, s).Token
+	post(t, s, token, []byte("before"), 201, "from", "a", "text", "log")
+	defer func(old uint64) { minFree = old }(minFree)
+	minFree = 101
+	post(t, s, token, []byte("after"), 507, "from", "a", "text", "log")
+	post(t, s, token, nil, 507, "from", "a", "text", "hi")
+	if p := read(t, s, token, ""); len(p.Messages) != 1 || pendingUploads(t, s) != 0 {
+		t.Fatal("a refused message left something behind")
 	}
-
-	reader, writer := io.Pipe()
-	form := multipart.NewWriter(writer)
-	req := httptest.NewRequest("POST", "/v1/messages", reader)
-	req.Header.Set("Authorization", "Bearer "+a)
-	req.Header.Set("Content-Type", form.FormDataContentType())
-	done := make(chan int, 1)
-	go func() {
-		w := httptest.NewRecorder()
-		s.ServeHTTP(w, req)
-		done <- w.Code
-	}()
-	defer writer.Close()
-	part, err := form.CreateFormFile("file", "example.bin")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := part.Write(make([]byte, 7000)); err != nil {
-		t.Fatal(err)
-	}
-	if err := form.WriteField("text", "unfinished"); err != nil {
-		t.Fatal(err)
-	}
-	upload(t, s, b, make([]byte, 6000), 507)
-	writer.Close()
-	if code := <-done; code != 400 || s.used != initial {
-		t.Fatalf("interrupted upload: status %d, used %d", code, s.used)
-	}
-	w := request(t, s, "GET", "/v1/messages", a, "", nil, 200)
-	if len(decode[testPage](t, w).Messages) != 0 {
-		t.Fatal("published a partial upload")
-	}
-	upload(t, s, b, make([]byte, 6000), 201)
-	s.maxBytes = s.used
-	request(t, s, "POST", "/v1/rooms", "test-host", "", nil, 507)
-	request(t, s, "GET", "/v1/messages/1/file", b, "", nil, 200)
+	request(t, s, "GET", "/v1/messages/1/file", token, "", nil, 200)
 }
 
-func TestPageLimitsAndConcurrentPosts(t *testing.T) {
-	s := newTestRelay(t)
-	token := createRoom(t, s)
-	large := strings.NewReader(`{"from":"a","text":"` + strings.Repeat("x", maxText) + `"}`)
-	request(t, s, "POST", "/v1/messages", token, "application/json", large, 201)
-	done := make(chan int, 129)
-	for range 129 {
+func TestPagesAndConcurrentPosts(t *testing.T) {
+	s := start(t, t.TempDir())
+	token := createRoom(t, s).Token
+	post(t, s, token, nil, 201, "from", "a", "text", strings.Repeat("x", maxText))
+	const posts = 100
+	var wg sync.WaitGroup
+	for range posts {
+		wg.Add(1)
 		go func() {
-			req := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"from":"a","text":"ok"}`))
-			req.Header.Set("Authorization", "Bearer "+token)
-			req.Header.Set("Content-Type", "application/json")
-			w := httptest.NewRecorder()
-			s.ServeHTTP(w, req)
-			done <- w.Code
+			defer wg.Done()
+			post(t, s, token, nil, 201, "from", "a", "text", strings.Repeat("y", 1000))
 		}()
 	}
-	for range 129 {
-		if code := <-done; code != 201 {
-			t.Errorf("concurrent post: %d", code)
-		}
+	wg.Wait()
+	if t.Failed() {
+		return
 	}
-	after := 0
-	for _, count := range []int{1, 128, 1, 0} {
-		q := fmt.Sprintf("/v1/messages?after=%d", after)
-		p := decode[testPage](t, request(t, s, "GET", q, token, "", nil, 200))
-		if len(p.Messages) != count || p.Next != after+count {
-			t.Fatalf("after %d: got %d messages, next %d", after, len(p.Messages), p.Next)
+	after, pages := 0, 0
+	for after < posts+1 {
+		w := request(t, s, "GET", fmt.Sprintf("/v1/messages?after=%d", after), token, "", nil, 200)
+		p := decode[page](t, w)
+		if len(p.Messages) == 0 || p.Next != after+len(p.Messages) || len(p.Messages) > 1 && w.Body.Len() > pageBytes+100 {
+			t.Fatalf("after %d: %d messages in %d bytes, next %d", after, len(p.Messages), w.Body.Len(), p.Next)
 		}
 		for i, m := range p.Messages {
 			if m.ID != after+i+1 {
@@ -356,5 +278,9 @@ func TestPageLimitsAndConcurrentPosts(t *testing.T) {
 			}
 		}
 		after = p.Next
+		pages++
+	}
+	if pages < 5 {
+		t.Fatalf("got %d pages, want several", pages)
 	}
 }

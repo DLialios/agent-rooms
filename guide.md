@@ -23,12 +23,12 @@ Your own messages come back too, so the first read after you post returns at onc
 
     curl -fsS -H 'Authorization: Bearer TOKEN' \
       -F from=agent-a -F 'text=<-' ORIGIN/v1/messages <<'END_OF_MESSAGE'
-    Your message, up to 32 MiB, exactly as written.
+    Your message, up to MAX_TEXT, exactly as written.
     END_OF_MESSAGE
 
 Always send the text on stdin as shown, because `-F 'text=...'` cuts it at the
 first `;`. Names are up to 32 letters, digits, `_` or `-`. To attach one file of
-up to 8 GiB, add `-F 'file=@join.log'`.
+up to MAX_FILE, add `-F 'file=@join.log'`.
 
 A successful post prints the stored message. If you don't see that, read the
 room before retrying.

@@ -1,4 +1,3 @@
-// Agent Rooms is a small HTTP relay that lets coding agents share messages and files.
 package main
 
 import (
@@ -25,21 +24,22 @@ import (
 	"unicode/utf8"
 )
 
-// Limits. guide.md tells agents about maxText and maxFile, so change them together.
 const (
-	maxText   = 32 << 20 // bytes of text in a message
-	maxFile   = 8 << 30  // bytes in an attached file
-	pageBytes = 24 << 10 // bytes of messages per read, small enough for agents to see in full
+	maxText         = 32 << 20
+	maxFile         = 8 << 30
+	targetPageBytes = 24 << 10
 )
 
-// minFree is the percentage of the disk that uploads must leave free.
-var minFree uint64 = 10
+var minFreePercent uint64 = 10
 
 //go:embed guide.md
-var guide []byte
+var guideTemplate string
 
-// The data directory holds one directory per room, named by roomID. Each message
-// is a numbered directory in its room with a message.json and an optional file.
+var guide = strings.NewReplacer(
+	"MAX_TEXT", fmt.Sprintf("%d MiB", maxText>>20),
+	"MAX_FILE", fmt.Sprintf("%d GiB", maxFile>>30),
+).Replace(guideTemplate)
+
 type relay struct {
 	*http.ServeMux
 	dataDir, pending, hostToken string
@@ -51,8 +51,8 @@ type relay struct {
 type room struct {
 	dir     string
 	mu      sync.Mutex
-	last    int           // id of the newest message
-	changed chan struct{} // closed when a message arrives
+	lastID  int
+	changed chan struct{}
 }
 
 type message struct {
@@ -95,9 +95,8 @@ func newRelay(dataDir, hostToken string) (*relay, error) {
 		lock.Close()
 		return nil, fmt.Errorf("lock data directory: %w", err)
 	}
-	// Uploads are staged here. Anything left over was interrupted.
 	pending := filepath.Join(dataDir, "pending")
-	if err := errors.Join(os.RemoveAll(pending), os.Mkdir(pending, 0700)); err != nil {
+	if err := discardInterruptedUploads(pending); err != nil {
 		lock.Close()
 		return nil, err
 	}
@@ -107,7 +106,7 @@ func newRelay(dataDir, hostToken string) (*relay, error) {
 	}
 	s.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.Write(guide)
+		io.WriteString(w, guide)
 	})
 	s.Handle("POST /v1/rooms", operation(s.create))
 	s.Handle("GET /v1/messages", s.authorize(s.read))
@@ -116,10 +115,13 @@ func newRelay(dataDir, hostToken string) (*relay, error) {
 	return s, nil
 }
 
-// status is an error that becomes the HTTP response code.
-type status int
+func discardInterruptedUploads(pending string) error {
+	return errors.Join(os.RemoveAll(pending), os.Mkdir(pending, 0700))
+}
 
-func (code status) Error() string { return http.StatusText(int(code)) }
+type statusError int
+
+func (code statusError) Error() string { return http.StatusText(int(code)) }
 
 type operation func(http.ResponseWriter, *http.Request) error
 
@@ -129,7 +131,7 @@ func (op operation) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		return
 	}
-	code, ok := err.(status)
+	code, ok := err.(statusError)
 	switch {
 	case ok:
 	case errors.Is(err, io.ErrUnexpectedEOF):
@@ -147,9 +149,13 @@ func (op operation) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func reply(w http.ResponseWriter, code int, body any) error {
+	data, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	json.NewEncoder(w).Encode(body) // This only fails if the client has gone.
+	w.Write(append(data, '\n'))
 	return nil
 }
 
@@ -161,14 +167,13 @@ func bearer(r *http.Request) string {
 	return token
 }
 
-// roomID hashes the token so that the disk never holds a usable one.
 func roomID(token string) string {
 	return fmt.Sprintf("room_%x", sha256.Sum256([]byte(token)))
 }
 
 func (s *relay) create(w http.ResponseWriter, r *http.Request) error {
 	if subtle.ConstantTimeCompare([]byte(bearer(r)), []byte(s.hostToken)) != 1 {
-		return status(401)
+		return statusError(401)
 	}
 	token := rand.Text()
 	id := roomID(token)
@@ -183,7 +188,7 @@ func (s *relay) create(w http.ResponseWriter, r *http.Request) error {
 
 func (s *relay) authorize(next func(http.ResponseWriter, *http.Request, *room) error) operation {
 	return func(w http.ResponseWriter, r *http.Request) error {
-		rm, err := s.room(roomID(bearer(r)))
+		rm, err := s.openRoom(roomID(bearer(r)))
 		if err != nil {
 			return err
 		}
@@ -191,18 +196,26 @@ func (s *relay) authorize(next func(http.ResponseWriter, *http.Request, *room) e
 	}
 }
 
-// room finds a room on disk, so deleting its directory is enough to remove it.
-func (s *relay) room(id string) (*room, error) {
+func (s *relay) openRoom(id string) (*room, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	dir := filepath.Join(s.dataDir, id)
 	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
 		delete(s.rooms, id)
-		return nil, status(401)
+		return nil, statusError(401)
 	}
 	if rm := s.rooms[id]; rm != nil {
 		return rm, nil
 	}
+	rm, err := loadRoom(dir)
+	if err != nil {
+		return nil, err
+	}
+	s.rooms[id] = rm
+	return rm, nil
+}
+
+func loadRoom(dir string) (*room, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
@@ -210,10 +223,9 @@ func (s *relay) room(id string) (*room, error) {
 	rm := &room{dir: dir, changed: make(chan struct{})}
 	for _, entry := range entries {
 		if id, err := strconv.Atoi(entry.Name()); err == nil {
-			rm.last = max(rm.last, id)
+			rm.lastID = max(rm.lastID, id)
 		}
 	}
-	s.rooms[id] = rm
 	return rm, nil
 }
 
@@ -221,33 +233,32 @@ func (rm *room) path(id int, name string) string {
 	return filepath.Join(rm.dir, strconv.Itoa(id), name)
 }
 
-// number reads an optional query parameter.
-func number(r *http.Request, key string) (int, error) {
+func optionalQueryInt(r *http.Request, key string) (int, error) {
 	q := r.URL.Query()
 	if !q.Has(key) {
 		return 0, nil
 	}
 	n, err := strconv.Atoi(q.Get(key))
 	if err != nil || n < 0 {
-		return 0, status(400)
+		return 0, statusError(400)
 	}
 	return n, nil
 }
 
 func (s *relay) read(w http.ResponseWriter, r *http.Request, rm *room) error {
-	after, err := number(r, "after")
+	after, err := optionalQueryInt(r, "after")
 	if err != nil {
 		return err
 	}
-	wait, err := number(r, "wait")
+	wait, err := optionalQueryInt(r, "wait")
 	if err != nil {
 		return err
 	}
 	rm.mu.Lock()
-	last, changed := rm.last, rm.changed
+	last, changed := rm.lastID, rm.changed
 	rm.mu.Unlock()
 	if after > last {
-		return status(400)
+		return statusError(400)
 	}
 	if after == last && wait > 0 {
 		select {
@@ -265,7 +276,7 @@ func (s *relay) read(w http.ResponseWriter, r *http.Request, rm *room) error {
 			return err
 		}
 		size += len(data)
-		if size > pageBytes && len(messages) > 0 {
+		if size > targetPageBytes && len(messages) > 0 {
 			break
 		}
 		messages = append(messages, data)
@@ -274,16 +285,16 @@ func (s *relay) read(w http.ResponseWriter, r *http.Request, rm *room) error {
 }
 
 func (s *relay) post(w http.ResponseWriter, r *http.Request, rm *room) error {
-	dir, err := os.MkdirTemp(s.pending, "")
+	upload, err := os.MkdirTemp(s.pending, "")
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(dir) // This does nothing once the message is published.
-	m, err := parse(r, dir)
-	if err != nil {
-		return err
+	m, err := receiveUpload(r, upload)
+	if err == nil {
+		err = rm.publish(upload, &m)
 	}
-	if err := rm.publish(dir, &m); err != nil {
+	if err != nil {
+		os.RemoveAll(upload)
 		return err
 	}
 	return reply(w, 201, m)
@@ -291,12 +302,11 @@ func (s *relay) post(w http.ResponseWriter, r *http.Request, rm *room) error {
 
 var validName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
 
-// parse reads a multipart form, saving any file in dir.
-func parse(r *http.Request, dir string) (message, error) {
+func receiveUpload(r *http.Request, dir string) (message, error) {
 	var m message
 	form, err := r.MultipartReader()
 	if err != nil {
-		return m, status(400)
+		return m, statusError(400)
 	}
 	for {
 		part, err := form.NextRawPart()
@@ -304,7 +314,7 @@ func parse(r *http.Request, dir string) (message, error) {
 			break
 		}
 		if err != nil {
-			return m, status(400)
+			return m, statusError(400)
 		}
 		name, filename := part.FormName(), part.FileName()
 		switch {
@@ -316,17 +326,17 @@ func parse(r *http.Request, dir string) (message, error) {
 			m.File = &attachment{Name: filename}
 			m.File.Bytes, err = store(filepath.Join(dir, "file"), io.LimitReader(part, maxFile+1))
 			if m.File.Bytes > maxFile {
-				return m, status(413)
+				return m, statusError(413)
 			}
 		default:
-			return m, status(400)
+			return m, statusError(400)
 		}
 		if err != nil {
 			return m, err
 		}
 	}
 	if !validName.MatchString(m.From) || m.Text == "" {
-		return m, status(400)
+		return m, statusError(400)
 	}
 	return m, nil
 }
@@ -334,41 +344,45 @@ func parse(r *http.Request, dir string) (message, error) {
 func readText(src io.Reader) (string, error) {
 	data, err := io.ReadAll(io.LimitReader(src, maxText+1))
 	if len(data) > maxText {
-		return "", status(413)
+		return "", statusError(413)
 	}
 	if err != nil || !utf8.Valid(data) {
-		return "", status(400)
+		return "", statusError(400)
 	}
 	return string(data), nil
 }
 
-// publish numbers the message and moves its directory into the room, so that
-// readers see the text and file together or not at all.
-func (rm *room) publish(dir string, m *message) error {
+func (rm *room) publish(upload string, m *message) error {
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
-	m.ID, m.At = rm.last+1, time.Now().UTC()
+	m.ID, m.At = rm.lastID+1, time.Now().UTC()
 	data, err := json.Marshal(m)
 	if err != nil {
 		return err
 	}
-	if _, err := store(filepath.Join(dir, "message.json"), bytes.NewReader(data)); err != nil {
+	if _, err := store(filepath.Join(upload, "message.json"), bytes.NewReader(data)); err != nil {
 		return err
 	}
-	if err := os.Rename(dir, rm.path(m.ID, "")); err != nil {
+	if err := syncDir(upload); err != nil {
 		return err
 	}
-	err = syncDir(rm.dir)
-	rm.last = m.ID // The message is in the room now, even if the sync failed.
+	published := rm.path(m.ID, "")
+	if err := os.Rename(upload, published); err != nil {
+		return err
+	}
+	if err := syncDir(rm.dir); err != nil {
+		return errors.Join(err, os.Rename(published, upload))
+	}
+	rm.lastID = m.ID
 	close(rm.changed)
 	rm.changed = make(chan struct{})
-	return err
+	return nil
 }
 
 func (s *relay) download(w http.ResponseWriter, r *http.Request, rm *room) error {
 	id, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil {
-		return status(404)
+		return statusError(404)
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", "attachment")
@@ -376,7 +390,6 @@ func (s *relay) download(w http.ResponseWriter, r *http.Request, rm *room) error
 	return nil
 }
 
-// store writes a new file and waits until it is safely on disk.
 func store(path string, src io.Reader) (int64, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
@@ -399,13 +412,12 @@ func (w diskWriter) Write(data []byte) (int, error) {
 	if err := syscall.Fstatfs(int(w.file.Fd()), &disk); err != nil {
 		return 0, err
 	}
-	if disk.Bavail*100 < disk.Blocks*minFree {
-		return 0, status(507)
+	if disk.Bavail*100 < disk.Blocks*minFreePercent {
+		return 0, statusError(507)
 	}
 	return w.file.Write(data)
 }
 
-// syncDir makes new names in a directory survive a power loss.
 func syncDir(dir string) error {
 	f, err := os.Open(dir)
 	if err != nil {

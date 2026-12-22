@@ -53,7 +53,7 @@ with your domain here and in `invite.txt`.
 
 ## Create a room
 
-Run this on the VM. Put the `token` it prints and your goal in the invite, and
+Run this on the VM. Put the `token` it prints and your task in the invite, and
 keep the `room_id` for deleting the room later.
 
 ```sh
